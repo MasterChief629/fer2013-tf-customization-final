@@ -5,30 +5,25 @@ Target Dataset: FER-2013 Facial Expression Images
 """
 
 import os
-import numpy as np
+ 
 import tensorflow as tf
 from tensorflow.keras import layers
-
-#reproducibility seed initialization
+ 
+ 
 def set_seed(seed=42):
-    """Sets system-wide seeds for reproducibility and forces deterministic execution."""
-    os.environ['PYTHONHASHSEED'] = str(seed)
-    np.random.seed(seed)
-    tf.random.set_seed(seed)
-    
-    #deterministic operations
-    os.environ['TF_DETERMINISTIC_OPS'] = '1'
-    os.environ['TF_CUDNN_DETERMINISTIC'] = '1'
+    """Seeds Python/NumPy/TensorFlow and turns on deterministic ops."""
+    os.environ["PYTHONHASHSEED"] = str(seed)
+    tf.keras.utils.set_random_seed(seed)
     print(f"--- Global random seed set to: {seed} ---")
-
-#class distribution printer
+ 
+ 
 def print_class_distributions(directory_path, split_name):
     """Parses and prints per-class directory sample counts."""
     print(f"\n--- Class Distribution for {split_name.upper()} ---")
     if not os.path.exists(directory_path):
         print(f"Error: Directory {directory_path} does not exist.")
         return
-    
+ 
     total_images = 0
     for category in sorted(os.listdir(directory_path)):
         category_path = os.path.join(directory_path, category)
@@ -37,115 +32,84 @@ def print_class_distributions(directory_path, split_name):
             total_images += count
             print(f"  * {category}: {count} images")
     print(f"Total {split_name} images: {total_images}")
-
-#preprocessing function
-def preprocess_image(image, label, transfer_learning=False):
+ 
+ 
+def build_pipelines(batch_size=64, img_size=(48, 48), seed=42, use_transfer_learning=False,
+                    val_split=0.1, data_root=os.path.join("..", "data")):
     """
-    Normalizes images to [0, 1] range and applies per-image standardization.
-    Optionally morphs and resizes the image tensor structure for downstream Transfer Learning models.
-    """
-    #scaling normalization to [0, 1]
-    image = tf.cast(image, tf.float32) / 255.0
-    
-    #standardize
-    image = tf.image.per_image_standardization(image)
-    
-    #dynamic adjustment path for Transfer Models
-    if transfer_learning:
-        #convert grayscale to RGB
-        image = tf.image.grayscale_to_rgb(image)
-        #upscale frame resolution
-        image = tf.image.resize(image, [224, 224])
-        
-    return image, label
-
-#pipeline builder
-def build_pipelines(batch_size=64, img_size=(48, 48), seed=42, use_transfer_learning=False):
-    """
-    Builds optimized tf.data.Dataset pipelines for training and testing.
-    
     Returns:
-        baseline_train_ds, augmented_train_ds, test_ds, class_names
+        baseline_train_ds, augmented_train_ds, val_ds, test_ds, class_names
+ 
+    The validation set is carved out of the training folder, so the test set is only used
+    for the final report (checkpoint selection in train.py uses the validation set).
     """
-    # Initialize seeds
     set_seed(seed)
-    
-    # Relative paths mapping up from the 'src' subfolder
-    train_dir = os.path.join("..", "data", "train")
-    test_dir  = os.path.join("..", "data", "test")
-    
-    #display distributions
+ 
+    train_dir = os.path.join(data_root, "train")
+    test_dir = os.path.join(data_root, "test")
     print_class_distributions(train_dir, "train")
     print_class_distributions(test_dir, "test")
-    
+ 
     AUTOTUNE = tf.data.AUTOTUNE
-
-
-    
-    #load datasets from directories
-    raw_train_ds = tf.keras.utils.image_dataset_from_directory(
-        train_dir,
-        labels='inferred',
-        label_mode='categorical',
-        color_mode='grayscale',
-        batch_size=batch_size,
-        image_size=img_size,
-        shuffle=True,
-        seed=seed
-    )
-
-    raw_test_ds = tf.keras.utils.image_dataset_from_directory(
-        test_dir,
-        labels='inferred',
-        label_mode='categorical',
-        color_mode='grayscale',
-        batch_size=batch_size,
-        image_size=img_size,
-        shuffle=False
-    )
-    
-    class_names = raw_train_ds.class_names
-
-
-    
-    #augmentation layers for training dataset
-    data_augmentation_layers = tf.keras.Sequential([
+ 
+    # Unbatched (batch_size=None) so we can shuffle individual samples, then batch ourselves.
+    # IMPORTANT: train and validation must be loaded with the SAME seed, validation_split AND shuffle=True;
+    # the file list is shuffled inside image_dataset_from_directory before it is split, so a different
+    # shuffle setting would make the two subsets overlap.
+    def load(directory, **kw):
+        return tf.keras.utils.image_dataset_from_directory(
+            directory, labels="inferred", label_mode="categorical", color_mode="grayscale",
+            batch_size=None, image_size=img_size, **kw)
+ 
+    raw_train = load(train_dir, validation_split=val_split, subset="training", seed=seed, shuffle=True)
+    raw_val = load(train_dir, validation_split=val_split, subset="validation", seed=seed, shuffle=True)
+    raw_test = load(test_dir, shuffle=False)
+    class_names = raw_train.class_names
+ 
+    def scale(x, y):
+        return tf.cast(x, tf.float32) / 255.0, y
+ 
+    def to_backbone_size(x, y):
+        x = tf.image.grayscale_to_rgb(x)
+        return tf.image.resize(x, [224, 224]), y
+ 
+    augmenter = tf.keras.Sequential([
         layers.RandomFlip("horizontal", seed=seed),
         layers.RandomRotation(0.15, seed=seed),
         layers.RandomZoom(0.15, seed=seed),
-        layers.RandomContrast(0.15, seed=seed)
+        layers.RandomContrast(0.15, seed=seed),
     ])
-    
-    def apply_train_augmentation(image, label):
-        return data_augmentation_layers(image, training=True), label
-
-
-
-    #BASELINE DATASETS
-    baseline_train_ds = raw_train_ds.map(
-        lambda x, y: preprocess_image(x, y, transfer_learning=use_transfer_learning), 
-        num_parallel_calls=AUTOTUNE
-    ).cache().shuffle(buffer_size=1000, seed=seed).prefetch(buffer_size=AUTOTUNE)
-
-    #AUGMENTED TRAINING DATASET
-    augmented_train_ds = raw_train_ds.map(
-        lambda x, y: preprocess_image(x, y, transfer_learning=use_transfer_learning), 
-        num_parallel_calls=AUTOTUNE
-    ).map(
-        apply_train_augmentation, 
-        num_parallel_calls=AUTOTUNE
-    ).cache().shuffle(buffer_size=1000, seed=seed).prefetch(buffer_size=AUTOTUNE)
-
-    #CLEAN TESTING DATASET
-    test_ds = raw_test_ds.map(
-        lambda x, y: preprocess_image(x, y, transfer_learning=use_transfer_learning), 
-        num_parallel_calls=AUTOTUNE
-    ).cache().prefetch(buffer_size=AUTOTUNE)
-    
+ 
+    def augment(x, y):
+        x = augmenter(x, training=True)
+        return tf.clip_by_value(x, 0.0, 1.0), y  # keep the [0, 1] contract
+ 
+    # Cache the small 48x48 grayscale tensors only. Caching 224x224x3 float32 would need ~17 GB for train.
+    # Augmentation and resizing come AFTER the cache, so each epoch sees fresh random augmentations.
+    train_cached = raw_train.map(scale, num_parallel_calls=AUTOTUNE).cache()
+ 
+    def finish(ds):
+        if use_transfer_learning:
+            ds = ds.map(to_backbone_size, num_parallel_calls=AUTOTUNE)
+        return ds.prefetch(AUTOTUNE)
+ 
+    def train_pipeline(augmented):
+        ds = train_cached.shuffle(30_000, seed=seed, reshuffle_each_iteration=True).batch(batch_size)
+        if augmented:
+            ds = ds.map(augment, num_parallel_calls=AUTOTUNE)
+        return finish(ds)
+ 
+    def eval_pipeline(raw):
+        return finish(raw.map(scale, num_parallel_calls=AUTOTUNE).cache().batch(batch_size))
+ 
+    baseline_train_ds = train_pipeline(augmented=False)
+    augmented_train_ds = train_pipeline(augmented=True)
+    val_ds = eval_pipeline(raw_val)
+    test_ds = eval_pipeline(raw_test)
+ 
     print("\n--- All tf.data Processing Pipelines Completed Successfully ---")
-    return baseline_train_ds, augmented_train_ds, test_ds, class_names
-
-# Allow running file standalone to verify setup paths work
+    return baseline_train_ds, augmented_train_ds, val_ds, test_ds, class_names
+ 
+ 
 if __name__ == "__main__":
     build_pipelines()
-

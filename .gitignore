@@ -1,0 +1,23 @@
+# Python
+__pycache__/
+*.pyc
+
+
+checkpoints/
+
+# Anaconda environments
+.venv/
+venv/
+env/
+
+# Dataset
+data/
+
+# TensorFlow logs
+logs/
+
+# Temporary files
+*.tmp
+*.log
+
+.pytest_cache/
